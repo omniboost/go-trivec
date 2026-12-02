@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"net/http"
 	"net/http/httputil"
@@ -14,7 +13,10 @@ import (
 	"path"
 	"strings"
 	"text/template"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/omniboost/go-httperr"
 	"gitlab.com/tozd/go/errors"
 )
 
@@ -392,51 +394,69 @@ func (c *Client) Unmarshal(r io.Reader, vv []interface{}, optionalVv []interface
 
 // CheckResponse checks the Client response for errors, and returns them if
 // present. A response is considered an error if it has a status code outside
-// the 200 range. Client error responses are expected to have either no response
-// body, or a json response body that maps to ErrorResponse. Any other response
-// body will be silently ignored.
+// the 200 range. Every error carries the HTTP status code (*httperr.Error).
+// A json body that maps to ErrorResponse or HTTPError is returned as is; a plain
+// text body (e.g. from a proxy like ngrok or http.sys) is added to the message;
+// any other body is reduced to the HTTP status.
 func CheckResponse(r *http.Response) error {
-	errorResponse := &ErrorResponse{Response: r}
-
-	// Don't check content-lenght: a created response, for example, has no body
-	// if r.Header.Get("Content-Length") == "0" {
-	// 	errorResponse.Errors.Message = r.Status
-	// 	return errorResponse
-	// }
-
 	if c := r.StatusCode; c >= 200 && c <= 299 {
 		return nil
 	}
 
 	// read data and copy it back
-	data, err := ioutil.ReadAll(r.Body)
-	r.Body = ioutil.NopCloser(bytes.NewReader(data))
+	data, err := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(data))
 	if err != nil {
-		return errorResponse
+		return &httperr.Error{StatusCode: r.StatusCode, Err: errors.Errorf("%s: reading response body: %w", r.Status, err)}
 	}
 
-	if r.ContentLength == 0 {
-		return fmt.Errorf("response body is empty, status: %s", r.Status)
+	if len(bytes.TrimSpace(data)) == 0 {
+		return &httperr.Error{StatusCode: r.StatusCode, Err: errors.Errorf("%s: response body is empty", r.Status)}
 	}
 
-	err = checkContentType(r)
-	if err != nil {
-		return errors.WithStack(err)
+	// a non-json error (e.g. a text/plain or html page from a proxy) can't be
+	// parsed: return the body if it's plain text, otherwise the HTTP status
+	if checkContentType(r) != nil {
+		if isPlainText(data) {
+			return &httperr.Error{StatusCode: r.StatusCode, Err: errors.Errorf("%s: %s", r.Status, truncate(bytes.TrimSpace(data), 512))}
+		}
+		return &httperr.Error{StatusCode: r.StatusCode, Err: errors.Errorf("%s (Content-Type %q)", r.Status, r.Header.Get("Content-Type"))}
 	}
 
-	// convert json to struct
-	if len(data) != 0 {
-		err = json.Unmarshal(data, &errorResponse)
-		if err != nil {
-			return errors.WithStack(err)
+	errorResponse := &ErrorResponse{Response: r}
+	httpErr := &HTTPError{Response: r}
+	_ = json.Unmarshal(data, errorResponse)
+	_ = json.Unmarshal(data, httpErr)
+	for _, e := range []error{errorResponse, httpErr} {
+		if msg := e.Error(); msg != "" {
+			return &httperr.Error{StatusCode: r.StatusCode, Err: errors.Errorf("%s: %w", r.Status, e)}
 		}
 	}
 
-	if errorResponse.Error() != "" {
-		return errorResponse
+	if errorResponse.Title != "" {
+		return &httperr.Error{StatusCode: r.StatusCode, Err: errors.Errorf("%s: %s", r.Status, errorResponse.Title)}
 	}
 
-	return nil
+	return &httperr.Error{StatusCode: r.StatusCode, Err: errors.Errorf("%s: %s", r.Status, truncate(bytes.TrimSpace(data), 512))}
+}
+
+// isPlainText reports whether b looks like a human readable message (letters,
+// digits, whitespace and common punctuation only), so not html or binary.
+func isPlainText(b []byte) bool {
+	s := bytes.TrimSpace(b)
+	return len(s) > 0 && utf8.Valid(s) && bytes.IndexFunc(s, func(r rune) bool {
+		return !unicode.IsLetter(r) &&
+			!unicode.IsDigit(r) &&
+			!unicode.IsSpace(r) &&
+			!strings.ContainsRune(`.,!?;:'"()-_/\@#%&*+=[]{}|~$`, r)
+	}) == -1
+}
+
+func truncate(b []byte, n int) string {
+	if len(b) <= n {
+		return string(b)
+	}
+	return string(b[:n]) + "..."
 }
 
 type ErrorResponse struct {
@@ -459,7 +479,7 @@ func (r *ErrorResponse) Error() string {
 	}
 
 	if err != nil {
-		err.Error()
+		return err.Error()
 	}
 	return ""
 }
